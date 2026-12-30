@@ -9,12 +9,27 @@ import {
 } from "./render.ts";
 
 export interface NotifyEvent {
+  readonly id?: unknown;
   readonly type: string;
   readonly data?: {
     readonly sessionID?: unknown;
     readonly error?: unknown;
     readonly reason?: unknown;
   } | null;
+}
+
+/** Process-wide claim of handled event ids, shared by every plugin instance in the server. */
+export const SEEN_EVENTS = Symbol.for("opencode-slack-notify.seen");
+export const MAX_SEEN_EVENTS = 1000;
+
+function seenEvents(): Set<string> {
+  const global = globalThis as Record<symbol, unknown>;
+  let seen = global[SEEN_EVENTS] as Set<string> | undefined;
+  if (!(seen instanceof Set)) {
+    seen = new Set<string>();
+    global[SEEN_EVENTS] = seen;
+  }
+  return seen;
 }
 
 export type GetSession = (sessionID: string) => Promise<SessionLike | undefined | null>;
@@ -24,11 +39,8 @@ export interface NotifierDeps {
   getSession: GetSession;
   send: (payload: SlackPayload) => Promise<void> | void;
   log?: Log;
-  /**
-   * When set, only sessions belonging to this project notify. Every plugin instance on an
-   * OpenCode server receives every session event, so the canonical instance filters by project.
-   */
-  projectID?: string;
+  /** Only sessions belonging to this project notify. */
+  projectID: string;
 }
 
 function errorMessage(error: unknown): string {
@@ -89,30 +101,36 @@ export function createNotifier(deps: NotifierDeps): (event: NotifyEvent) => Prom
         session = undefined;
       }
 
-      if (deps.projectID !== undefined) {
-        // The event stream is server-wide; filter to this project so other projects' sessions
-        // never notify and a single canonical instance handles worktree sessions too.
-        if (!session) {
-          log("debug", `skipping ${type} for session ${sessionID}: session could not be read`);
-          return;
-        }
-        if (session.projectID !== deps.projectID) {
-          log("debug", `skipping ${type} for session ${sessionID}: belongs to another project`);
-          return;
-        }
+      if (!session) {
+        log("debug", `skipping ${type} for session ${sessionID}: session could not be read`);
+        return;
+      }
+      if (session.projectID !== deps.projectID) {
+        log("debug", `skipping ${type} for session ${sessionID}: belongs to another project`);
+        return;
       }
 
-      if (config.sources !== undefined) {
-        if (!session) {
-          log("debug", `skipping ${type} for session ${sessionID}: session could not be read and sources filter is set`);
+      if (config.sources !== undefined && !shouldNotify(type, session.metadata, config)) {
+        log("debug", `skipping ${type} for session ${sessionID}: source does not match sources filter`);
+        return;
+      }
+
+      // Every loaded instance sees every event; claim the event id only after the filters so a
+      // skipped instance never consumes an event another instance should send, and claim it
+      // right before sending so one event produces one Slack message.
+      const eventID = event.id;
+      if (typeof eventID === "string" && eventID !== "") {
+        const seen = seenEvents();
+        const key = `${config.webhookEnv}:${eventID}`;
+        if (seen.has(key)) {
+          log("debug", `skipping duplicate delivery of ${type} event ${eventID}`);
           return;
         }
-        if (!shouldNotify(type, session.metadata, config)) {
-          log("debug", `skipping ${type} for session ${sessionID}: source does not match sources filter`);
-          return;
+        seen.add(key);
+        if (seen.size > MAX_SEEN_EVENTS) {
+          const oldest = seen.values().next().value;
+          if (oldest !== undefined) seen.delete(oldest);
         }
-      } else if (!session) {
-        log("debug", `session ${sessionID} unavailable; sending fallback ${type} notification`);
       }
 
       const error = type === "session.execution.failed" ? extractError(data?.error) : undefined;

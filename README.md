@@ -6,16 +6,17 @@ It is designed for a software-factory setup where sessions are started by [`open
 
 ## How it works
 
-- OpenCode runs a plugin instance for every location, including worktrees, and delivers every session event to every loaded instance. Only the instance whose directory is the project's canonical checkout runs; worktree instances return immediately. The canonical instance validates its options, reads the webhook URL from the environment variable named by `webhookEnv`, and subscribes once to the configured OpenCode event types with `ctx.event.subscribe({ types, signal })`. The subscription runs in the background; setup returns a cleanup function that aborts the subscription and stops the sender.
+- OpenCode runs a plugin instance for every location (the canonical checkout, linked worktrees, subdirectories) and delivers every session event to every loaded instance. Every instance validates its options, reads the webhook URL from the environment variable named by `webhookEnv`, and subscribes to the configured OpenCode event types with `ctx.event.subscribe({ types, signal })`. The subscription runs in the background; setup returns a cleanup function that aborts the subscription and stops the sender.
 - For each event it ignores unconfigured event types, requires a string `data.sessionID`, and fetches the session with `ctx.session.get`.
-- Only sessions belonging to the plugin instance's project (`session.projectID`) notify; sessions from other projects on the same server, and sessions whose lookup fails, are skipped. Worktree sessions belong to the same project, so they are covered by the canonical instance exactly once.
+- Only sessions belonging to the plugin instance's project (`session.projectID`) notify; sessions from other projects on the same server, and sessions whose lookup fails, are skipped. Worktree sessions and subdirectory sessions share the project id, so any loaded instance of that project can notify for them.
 - When `sources` is set, sessions whose `metadata.source` is not in the list are also skipped.
+- After those filters and right before sending, the event's `id` is claimed in a process-wide set keyed by `webhookEnv` and event id (bounded to 1000 entries). The first instance to claim an event sends it; the other instances loaded for the same project, worktree or clone skip it, so one session event produces one Slack message. Events without a string `id` are not de-duplicated.
 - A pure renderer turns the event and session into one Slack `mrkdwn` message: a status emoji, the agent or short label, what happened, a linked GitHub issue or pull request when metadata has `repo`, `kind` and `number`, an error line for failed runs, and a final `Session:` line.
 - The agent name comes from `session.agent`, or from the title prefix (`[gh issue #12] builder: Title`), or from `metadata.rule`, or falls back to `session`.
 - Dynamic text is whitespace-collapsed and escaped for Slack (`&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;`). Titles are truncated to about 200 characters and error details to about 500 characters.
 - For factory sessions, the GitHub URL is `https://github.com/<repo>/<issues|pull>/<number>` and is rendered as `<url|repo#number>`. Pull requests include the first 7 characters of `metadata.sha` when present.
 - Stream errors are logged as warnings unless the subscription was aborted by cleanup.
-- The event stream is server-wide, not location-scoped: without the canonical-only gate and the `projectID` filter, a session in a worktree would notify once for the checkout and once for each worktree that ever loaded the plugin.
+- The event stream is server-wide, not location-scoped, and the server may load only a worktree or subdirectory instance (never the checkout). Two clones of one repository can also share a project id. That is why every instance subscribes, filters by `projectID`, and claims each event id once process-wide before sending.
 
 Supported event names:
 
@@ -127,14 +128,6 @@ Ordinary session without GitHub metadata:
 Session: ses_plain
 ```
 
-Fallback when the session cannot be read and no `sources` filter is configured:
-
-```text
-:x: session.execution.failed
-Error: ProviderError: rate limit exceeded
-Session: ses_unreadable
-```
-
 Status emojis: `session.created` → `:new:`, `session.execution.started` → `:arrow_forward:`, `session.execution.succeeded` → `:white_check_mark:`, `session.execution.failed` → `:x:`, `session.execution.interrupted` → `:warning:`.
 
 ## Slack setup
@@ -152,9 +145,9 @@ If the webhook was created for a specific channel, that channel is the one Slack
 
 - **One-way only.** The plugin posts notifications and never reads Slack. It cannot reply, create threads, accept Slack commands or approvals, or react to messages.
 - **Two-way needs something else.** Interactive Slack features require a Slack app bot token with the Events API or Socket Mode, or an MCP server. This plugin intentionally uses only an incoming webhook.
-- **Best effort, in memory.** The send queue is in-process. Pending notifications are lost if the OpenCode server restarts; messages already sent are not stored or retried after a restart.
+- **Best effort, in memory.** The send queue and the event-id claim set are in-process. Pending notifications are lost if the OpenCode server restarts; messages already sent are not stored or retried after a restart. If two separate OpenCode servers post to the same webhook, each server de-duplicates on its own.
 - **Plain text messages.** Messages use Slack `mrkdwn` text plus optional `username`, `icon_emoji` and `channel` payload fields; there are no Block Kit blocks or attachments.
-- **One message per event for this project.** OpenCode delivers every session event to every loaded plugin instance; only the canonical checkout instance subscribes, and it ignores sessions from other projects. Worktree sessions of the same project notify once.
+- **One message per event for this project.** Every loaded plugin instance receives every session event; instances of other projects skip it by `projectID`, and the process-wide event-id claim lets exactly one of a project's instances send it. This covers worktree and subdirectory instances, and two clones of one repository sharing a project id.
 
 ## Delivery and retry behaviour
 
