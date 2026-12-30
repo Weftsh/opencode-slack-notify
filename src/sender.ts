@@ -2,6 +2,7 @@ import type { Log } from "./log.ts";
 import type { SlackPayload } from "./render.ts";
 
 export const MIN_SEND_INTERVAL_MS = 1000;
+export const SENDER_STATES = Symbol.for("opencode-slack-notify.sender-state");
 export const MAX_RETRIES = 2;
 export const RETRY_BASE_MS = 1000;
 export const MAX_RETRY_AFTER_MS = 30_000;
@@ -42,9 +43,36 @@ export function retryAfterMs(
   return Math.min(seconds * 1000, maxMs);
 }
 
+interface QueueState {
+  tail: Promise<void>;
+  lastPostAt: number | undefined;
+}
+
+function queueStates(): Map<string, QueueState> {
+  const global = globalThis as Record<symbol, unknown>;
+  let states = global[SENDER_STATES] as Map<string, QueueState> | undefined;
+  if (!(states instanceof Map)) {
+    states = new Map<string, QueueState>();
+    global[SENDER_STATES] = states;
+  }
+  return states;
+}
+
+function queueStateFor(webhookUrl: string): QueueState {
+  const states = queueStates();
+  let state = states.get(webhookUrl);
+  if (!state) {
+    state = { tail: Promise.resolve(), lastPostAt: undefined };
+    states.set(webhookUrl, state);
+  }
+  return state;
+}
+
 /**
  * Serializes Slack incoming-webhook POSTs, spaces them at least minIntervalMs apart, and retries
  * HTTP 429 and 5xx responses. `send` never rejects: failures are logged without the webhook URL.
+ * The queue and last-post time are shared process-wide per webhook URL, so several loaded plugin
+ * instances posting to the same Slack webhook still respect the rate limit together.
  */
 export class SlackSender {
   private readonly webhookUrl: string;
@@ -58,12 +86,12 @@ export class SlackSender {
   private readonly retryBaseMs: number;
   private readonly maxRetryAfterMs: number;
 
-  private tail: Promise<void> = Promise.resolve();
-  private lastPostAt: number | undefined;
+  private readonly queue: QueueState;
   private stopped = false;
 
   constructor(options: SenderOptions) {
     this.webhookUrl = options.webhookUrl;
+    this.queue = queueStateFor(options.webhookUrl);
     this.timeoutSeconds = options.timeoutSeconds;
     this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
     this.now = options.now ?? (() => Date.now());
@@ -87,11 +115,11 @@ export class SlackSender {
       return Promise.resolve();
     }
 
-    const task = this.tail.then(() => this.deliver(payload));
+    const task = this.queue.tail.then(() => this.deliver(payload));
     const safe = task.catch((error) => {
       this.log("error", `unexpected Slack sender error: ${this.redact(errorMessage(error))}`);
     });
-    this.tail = safe;
+    this.queue.tail = safe;
     return safe;
   }
 
@@ -116,7 +144,7 @@ export class SlackSender {
       }
 
       let response: Response;
-      this.lastPostAt = this.now();
+      this.queue.lastPostAt = this.now();
       try {
         response = await this.fetchImpl(this.webhookUrl, {
           method: "POST",
@@ -159,8 +187,8 @@ export class SlackSender {
   }
 
   private async waitForSpacing(): Promise<void> {
-    if (this.lastPostAt === undefined) return;
-    const elapsed = this.now() - this.lastPostAt;
+    if (this.queue.lastPostAt === undefined) return;
+    const elapsed = this.now() - this.queue.lastPostAt;
     const wait = this.minIntervalMs - elapsed;
     if (wait > 0) await this.sleep(wait);
   }

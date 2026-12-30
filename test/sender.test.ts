@@ -1,11 +1,17 @@
-import { describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 import type { Log, LogLevel } from "../src/log.ts";
 import {
   MAX_RETRY_AFTER_MS,
+  SENDER_STATES,
   SlackSender,
   retryAfterMs,
   type FetchLike,
 } from "../src/sender.ts";
+
+beforeEach(() => {
+  const states = (globalThis as Record<symbol, unknown>)[SENDER_STATES];
+  if (states instanceof Map) states.clear();
+});
 
 const WEBHOOK_URL = "https://hooks.slack.example/services/T000/B000/SECRETVALUE";
 
@@ -323,3 +329,85 @@ describe("SlackSender", () => {
     expect(calls).toBe(1);
   });
 });
+
+describe("SlackSender shared queue", () => {
+  test("shares one queue and spacing across senders for the same webhook URL, separately per URL", async () => {
+    const clock = fakeClock();
+    const starts: Array<{ url: string; at: number }> = [];
+    const fetchImpl: FetchLike = async (url) => {
+      starts.push({ url, at: clock.now() });
+      return textResponse(200, "ok");
+    };
+    const make = (url: string) =>
+      new SlackSender({
+        webhookUrl: url,
+        timeoutSeconds: 10,
+        fetch: fetchImpl,
+        now: clock.now,
+        sleep: clock.sleep,
+        minIntervalMs: 1000,
+      });
+    const a = make(WEBHOOK_URL);
+    const b = make(WEBHOOK_URL);
+    const otherUrl = "https://hooks.slack.example/services/T000/B000/OTHER";
+    const c = make(otherUrl);
+
+    await Promise.all([a.send({ text: "a1" }), b.send({ text: "b1" }), a.send({ text: "a2" })]);
+    expect(starts).toEqual([
+      { url: WEBHOOK_URL, at: 0 },
+      { url: WEBHOOK_URL, at: 1000 },
+      { url: WEBHOOK_URL, at: 2000 },
+    ]);
+    expect(clock.sleeps).toEqual([1000, 1000]);
+
+    await c.send({ text: "c1" });
+    expect(starts.at(-1)).toEqual({ url: otherUrl, at: 2000 });
+    expect(clock.sleeps).toEqual([1000, 1000]);
+  });
+
+  test("a second sender waits for the first sender's in-flight post and spacing", async () => {
+    const clock = fakeClock();
+    const release = deferred();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const starts: number[] = [];
+    const fetchImpl: FetchLike = async () => {
+      starts.push(clock.now());
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await release.promise;
+      inFlight--;
+      return textResponse(200, "ok");
+    };
+    const make = () =>
+      new SlackSender({
+        webhookUrl: WEBHOOK_URL,
+        timeoutSeconds: 10,
+        fetch: fetchImpl,
+        now: clock.now,
+        sleep: clock.sleep,
+        minIntervalMs: 1000,
+      });
+    const first = make();
+    const second = make();
+    const p1 = first.send({ text: "one" });
+    const p2 = second.send({ text: "two" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(starts).toEqual([0]);
+    expect(maxInFlight).toBe(1);
+    release.resolve();
+    await Promise.all([p1, p2]);
+    expect(starts).toEqual([0, 1000]);
+    expect(maxInFlight).toBe(1);
+    expect(clock.sleeps).toEqual([1000]);
+  });
+});
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}

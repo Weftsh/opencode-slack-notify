@@ -1,12 +1,15 @@
 import { beforeEach, describe, expect, test, spyOn } from "bun:test";
 import plugin from "../src/index.ts";
 import { SEEN_EVENTS } from "../src/notify.ts";
+import { SENDER_STATES } from "../src/sender.ts";
 
 const ENV = "SLACK_NOTIFY_TEST_WEBHOOK_ENV";
 
 beforeEach(() => {
   const seen = (globalThis as Record<symbol, unknown>)[SEEN_EVENTS];
   if (seen instanceof Set) seen.clear();
+  const states = (globalThis as Record<symbol, unknown>)[SENDER_STATES];
+  if (states instanceof Map) states.clear();
 });
 
 function captureConsole(method: "log" | "error", onLine?: (line: string) => void) {

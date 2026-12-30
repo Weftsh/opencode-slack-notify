@@ -145,13 +145,13 @@ If the webhook was created for a specific channel, that channel is the one Slack
 
 - **One-way only.** The plugin posts notifications and never reads Slack. It cannot reply, create threads, accept Slack commands or approvals, or react to messages.
 - **Two-way needs something else.** Interactive Slack features require a Slack app bot token with the Events API or Socket Mode, or an MCP server. This plugin intentionally uses only an incoming webhook.
-- **Best effort, in memory.** The send queue and the event-id claim set are in-process. Pending notifications are lost if the OpenCode server restarts; messages already sent are not stored or retried after a restart. If two separate OpenCode servers post to the same webhook, each server de-duplicates on its own.
+- **Best effort, in memory.** The send queue (per webhook URL) and the event-id claim set are in-process, shared by all loaded plugin instances. Pending notifications are lost if the OpenCode server restarts; messages already sent are not stored or retried after a restart. If two separate OpenCode servers post to the same webhook, each server queues and de-duplicates on its own.
 - **Plain text messages.** Messages use Slack `mrkdwn` text plus optional `username`, `icon_emoji` and `channel` payload fields; there are no Block Kit blocks or attachments.
 - **One message per event for this project.** Every loaded plugin instance receives every session event; instances of other projects skip it by `projectID`, and the process-wide event-id claim lets exactly one of a project's instances send it. This covers worktree and subdirectory instances, and two clones of one repository sharing a project id.
 
 ## Delivery and retry behaviour
 
-- Messages are serialized through one queue and at least 1000 ms is kept between POST requests so bursts do not exceed Slack's incoming-webhook rate limit.
+- Messages are serialized through one queue per webhook URL, shared process-wide by every loaded plugin instance, and at least 1000 ms is kept between POST requests so bursts do not exceed Slack's incoming-webhook rate limit.
 - Each POST sends JSON with `content-type: application/json`, `redirect: "error"` (redirects are not followed), and a timeout signal from `AbortSignal.timeout(timeoutSeconds * 1000)`.
 - Any 2xx response is success.
 - HTTP 429 and 5xx responses are retried up to 2 times (at most 3 attempts total). The wait is the `Retry-After` header in seconds when present, capped at 30 seconds, otherwise 1 second. The 1000 ms spacing still applies between attempts.
