@@ -1,0 +1,18 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "opencode-slack-notify",
+      "options": {
+        "webhookEnv": "SLACK_WEBHOOK_URL",
+        "events": [
+          "session.created",
+          "session.execution.started",
+          "session.execution.succeeded",
+          "session.execution.failed",
+          "session.execution.interrupted"
+        ]
+      }
+    }
+  ]
+}

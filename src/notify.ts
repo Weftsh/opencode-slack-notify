@@ -1,0 +1,113 @@
+import { isSupportedEvent, type Config, type NotifyEventType } from "./config.ts";
+import type { Log } from "./log.ts";
+import {
+  renderMessage,
+  renderPayload,
+  type RenderError,
+  type SessionLike,
+  type SlackPayload,
+} from "./render.ts";
+
+export interface NotifyEvent {
+  readonly type: string;
+  readonly data?: {
+    readonly sessionID?: unknown;
+    readonly error?: unknown;
+    readonly reason?: unknown;
+  } | null;
+}
+
+export type GetSession = (sessionID: string) => Promise<SessionLike | undefined | null>;
+
+export interface NotifierDeps {
+  config: Config;
+  getSession: GetSession;
+  send: (payload: SlackPayload) => Promise<void> | void;
+  log?: Log;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function shouldNotify(
+  type: string,
+  metadata: Record<string, unknown> | undefined,
+  config: Pick<Config, "events" | "sources">,
+): boolean {
+  if (!isSupportedEvent(type) || !config.events.includes(type)) return false;
+  if (config.sources === undefined) return true;
+  const source = metadata?.source;
+  return typeof source === "string" && config.sources.includes(source);
+}
+
+export function extractError(error: unknown): RenderError {
+  if (typeof error !== "object" || error === null || Array.isArray(error)) {
+    return { type: "unknown", message: "unknown error" };
+  }
+  const obj = error as Record<string, unknown>;
+  const type = typeof obj.type === "string" && obj.type.trim() !== "" ? obj.type : "unknown";
+  const message =
+    typeof obj.message === "string" && obj.message.trim() !== "" ? obj.message : "unknown error";
+  return { type, message };
+}
+
+/**
+ * Build the event handler. Events outside the configured list, events without a session id, and
+ * events filtered out by `sources` never call `send`. Handler failures are logged, not thrown.
+ */
+export function createNotifier(deps: NotifierDeps): (event: NotifyEvent) => Promise<void> {
+  const { config, getSession, send } = deps;
+  const log: Log = deps.log ?? (() => {});
+
+  return async (event) => {
+    try {
+      const type = event?.type;
+      if (typeof type !== "string" || !isSupportedEvent(type) || !config.events.includes(type)) {
+        log("debug", `ignoring event type ${String(type)}`);
+        return;
+      }
+
+      const data = event.data;
+      const rawSessionID = data?.sessionID;
+      if (typeof rawSessionID !== "string" || rawSessionID.length === 0) {
+        log("debug", `ignoring ${type} event without a session id`);
+        return;
+      }
+      const sessionID = rawSessionID;
+
+      let session: SessionLike | undefined;
+      try {
+        session = (await getSession(sessionID)) ?? undefined;
+      } catch (error) {
+        log("debug", `could not read session ${sessionID} for ${type}: ${errorMessage(error)}`);
+        session = undefined;
+      }
+
+      if (config.sources !== undefined) {
+        if (!session) {
+          log("debug", `skipping ${type} for session ${sessionID}: session could not be read and sources filter is set`);
+          return;
+        }
+        if (!shouldNotify(type, session.metadata, config)) {
+          log("debug", `skipping ${type} for session ${sessionID}: source does not match sources filter`);
+          return;
+        }
+      } else if (!session) {
+        log("debug", `session ${sessionID} unavailable; sending fallback ${type} notification`);
+      }
+
+      const error = type === "session.execution.failed" ? extractError(data?.error) : undefined;
+      const message = renderMessage({ type: type as NotifyEventType, sessionID, session, error });
+      const payload = renderPayload(message, config);
+
+      try {
+        await send(payload);
+      } catch (error) {
+        log("error", `could not send Slack notification for session ${sessionID}: ${errorMessage(error)}`);
+      }
+    } catch (error) {
+      log("error", `failed to handle notification event: ${errorMessage(error)}`);
+    }
+  };
+}

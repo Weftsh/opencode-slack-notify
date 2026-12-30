@@ -1,0 +1,45 @@
+{
+  "name": "opencode-slack-notify",
+  "version": "0.1.0",
+  "description": "Post OpenCode session notifications to Slack through an incoming webhook.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Weftsh/opencode-slack-notify.git"
+  },
+  "homepage": "https://github.com/Weftsh/opencode-slack-notify#readme",
+  "bugs": {
+    "url": "https://github.com/Weftsh/opencode-slack-notify/issues"
+  },
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "examples",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "slack",
+    "webhook",
+    "notifications",
+    "agents",
+    "automation"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.7.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/node": "^20.19.0",
+    "typescript": "^7.1.2"
+  }
+}
