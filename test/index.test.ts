@@ -1,5 +1,8 @@
 import { describe, expect, test, spyOn } from "bun:test";
-import plugin from "../src/index.ts";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import plugin, { isCanonicalLocation } from "../src/index.ts";
 
 const ENV = "SLACK_NOTIFY_TEST_WEBHOOK_ENV";
 
@@ -16,11 +19,27 @@ function captureConsole(method: "log" | "error", onLine?: (line: string) => void
   };
 }
 
-function fakeContext(options: Record<string, unknown>, subscribe: (options: any) => AsyncIterable<unknown>) {
+interface FakeContextOverrides {
+  directory?: string;
+  canonical?: string;
+  projectID?: string;
+  /** When null, session lookup throws (unreadable session). */
+  session?: Record<string, unknown> | null;
+}
+
+function fakeContext(
+  options: Record<string, unknown>,
+  subscribe: (options: any) => AsyncIterable<unknown>,
+  overrides: FakeContextOverrides = {},
+) {
+  const directory = overrides.directory ?? "/tmp/slack-notify-test/repo";
+  const canonical = overrides.canonical ?? "/tmp/slack-notify-test/repo";
+  const projectID = overrides.projectID ?? "proj_test";
   const subscribeCalls: any[] = [];
   const sessionCalls: string[] = [];
   const ctx = {
     options,
+    location: { directory, project: { id: projectID, canonical } },
     event: {
       subscribe: (subscribeOptions: any) => {
         subscribeCalls.push(subscribeOptions);
@@ -30,8 +49,10 @@ function fakeContext(options: Record<string, unknown>, subscribe: (options: any)
     session: {
       get: async ({ sessionID }: { sessionID: string }) => {
         sessionCalls.push(sessionID);
+        if (overrides.session === null) throw new Error("SessionNotFoundError: not found");
         return {
           id: sessionID,
+          projectID,
           agent: "builder",
           title: "[gh issue #12] builder: Some title",
           metadata: {
@@ -42,6 +63,7 @@ function fakeContext(options: Record<string, unknown>, subscribe: (options: any)
             number: 12,
             sha: "",
           },
+          ...overrides.session,
         };
       },
     },
@@ -302,6 +324,106 @@ describe("opencode-slack-notify plugin", () => {
       errorConsole.restore();
       if (previousEnv === undefined) delete process.env[ENV];
       else process.env[ENV] = previousEnv;
+    }
+  });
+});
+
+describe("canonical-location and project scoping", () => {
+  test("isCanonicalLocation compares resolved directories", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "slack-notify-loc-")));
+    try {
+      const repo = join(root, "repo");
+      const link = join(root, "link");
+      const worktree = join(root, "worktree");
+      mkdirSync(repo);
+      mkdirSync(worktree);
+      symlinkSync(root, link);
+      expect(isCanonicalLocation({ location: { directory: repo, project: { canonical: repo } } })).toBe(true);
+      expect(
+        isCanonicalLocation({ location: { directory: link, project: { canonical: root } } }),
+      ).toBe(true);
+      expect(
+        isCanonicalLocation({ location: { directory: `${repo}/`, project: { canonical: repo } } }),
+      ).toBe(true);
+      expect(isCanonicalLocation({ location: { directory: worktree, project: { canonical: repo } } })).toBe(
+        false,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a worktree plugin instance does not validate, subscribe or log", async () => {
+    const previous = process.env[ENV];
+    delete process.env[ENV];
+    const logConsole = captureConsole("log");
+    const errorConsole = captureConsole("error");
+    try {
+      const { ctx, subscribeCalls } = fakeContext(
+        { webhookEnv: ENV },
+        () => {
+          throw new Error("should not subscribe");
+        },
+        { directory: "/tmp/slack-notify-test/worktree/task-1", canonical: "/tmp/slack-notify-test/repo" },
+      );
+      const cleanup = await plugin.setup(ctx as never);
+      expect(cleanup).toBeUndefined();
+      expect(subscribeCalls).toEqual([]);
+      expect(logConsole.lines).toEqual([]);
+      expect(errorConsole.lines).toEqual([]);
+    } finally {
+      logConsole.restore();
+      errorConsole.restore();
+      if (previous !== undefined) process.env[ENV] = previous;
+    }
+  });
+
+  test("sessions from another project and unreadable sessions do not notify", async () => {
+    const previous = process.env[ENV];
+    const previousDebug = process.env.SLACK_NOTIFY_DEBUG;
+    process.env[ENV] = "https://hooks.slack.example/services/T000/B000/SECRET";
+    process.env.SLACK_NOTIFY_DEBUG = "1";
+    const originalFetch = globalThis.fetch;
+    const fetchCalls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      fetchCalls.push(String(input));
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
+    const logConsole = captureConsole("log");
+    const errorConsole = captureConsole("error");
+    try {
+      for (const session of [{ projectID: "proj_other" }, null]) {
+        let streamDone!: () => void;
+        const done = new Promise<void>((resolve) => {
+          streamDone = resolve;
+        });
+        const { ctx, sessionCalls } = fakeContext(
+          { webhookEnv: ENV },
+          () =>
+            (async function* () {
+              yield { type: "session.execution.succeeded", data: { sessionID: "ses_probe" } };
+              await Promise.resolve();
+              streamDone();
+            })(),
+          { session },
+        );
+        const cleanup = await plugin.setup(ctx as never);
+        await done;
+        expect(sessionCalls).toEqual(["ses_probe"]);
+        await (cleanup as () => void)();
+      }
+      expect(fetchCalls).toEqual([]);
+      expect(logConsole.lines.join("\n")).toContain("belongs to another project");
+      expect(logConsole.lines.join("\n")).toContain("session could not be read");
+      expect(errorConsole.lines).toEqual([]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      logConsole.restore();
+      errorConsole.restore();
+      if (previous === undefined) delete process.env[ENV];
+      else process.env[ENV] = previous;
+      if (previousDebug === undefined) delete process.env.SLACK_NOTIFY_DEBUG;
+      else process.env.SLACK_NOTIFY_DEBUG = previousDebug;
     }
   });
 });

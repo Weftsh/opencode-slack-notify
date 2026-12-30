@@ -6,15 +6,16 @@ It is designed for a software-factory setup where sessions are started by [`open
 
 ## How it works
 
-- On setup, the plugin validates its options, reads the webhook URL from the environment variable named by `webhookEnv`, and subscribes to the configured OpenCode event types with `ctx.event.subscribe({ types, signal })`. The subscription runs in the background; setup returns a cleanup function that aborts the subscription and stops the sender.
+- OpenCode runs a plugin instance for every location, including worktrees, and delivers every session event to every loaded instance. Only the instance whose directory is the project's canonical checkout runs; worktree instances return immediately. The canonical instance validates its options, reads the webhook URL from the environment variable named by `webhookEnv`, and subscribes once to the configured OpenCode event types with `ctx.event.subscribe({ types, signal })`. The subscription runs in the background; setup returns a cleanup function that aborts the subscription and stops the sender.
 - For each event it ignores unconfigured event types, requires a string `data.sessionID`, and fetches the session with `ctx.session.get`.
-- When `sources` is set, only sessions whose `metadata.source` matches one of the entries are notified. If the session cannot be read and `sources` is set, the event is skipped. If no `sources` filter is configured and the session cannot be read, the plugin still sends a short fallback message with the event type and session id.
+- Only sessions belonging to the plugin instance's project (`session.projectID`) notify; sessions from other projects on the same server, and sessions whose lookup fails, are skipped. Worktree sessions belong to the same project, so they are covered by the canonical instance exactly once.
+- When `sources` is set, sessions whose `metadata.source` is not in the list are also skipped.
 - A pure renderer turns the event and session into one Slack `mrkdwn` message: a status emoji, the agent or short label, what happened, a linked GitHub issue or pull request when metadata has `repo`, `kind` and `number`, an error line for failed runs, and a final `Session:` line.
 - The agent name comes from `session.agent`, or from the title prefix (`[gh issue #12] builder: Title`), or from `metadata.rule`, or falls back to `session`.
 - Dynamic text is whitespace-collapsed and escaped for Slack (`&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;`). Titles are truncated to about 200 characters and error details to about 500 characters.
 - For factory sessions, the GitHub URL is `https://github.com/<repo>/<issues|pull>/<number>` and is rendered as `<url|repo#number>`. Pull requests include the first 7 characters of `metadata.sha` when present.
 - Stream errors are logged as warnings unless the subscription was aborted by cleanup.
-- Event subscription scope (for example whether events are filtered to the plugin's location) is determined by the OpenCode server. The plugin API only accepts event types and an `AbortSignal`.
+- The event stream is server-wide, not location-scoped: without the canonical-only gate and the `projectID` filter, a session in a worktree would notify once for the checkout and once for each worktree that ever loaded the plugin.
 
 Supported event names:
 
@@ -151,9 +152,9 @@ If the webhook was created for a specific channel, that channel is the one Slack
 
 - **One-way only.** The plugin posts notifications and never reads Slack. It cannot reply, create threads, accept Slack commands or approvals, or react to messages.
 - **Two-way needs something else.** Interactive Slack features require a Slack app bot token with the Events API or Socket Mode, or an MCP server. This plugin intentionally uses only an incoming webhook.
-- **Best effort, in memory.** The send queue is in-process. Pending notifications are lost if the OpenCode server restarts, and identical events are not deduplicated.
+- **Best effort, in memory.** The send queue is in-process. Pending notifications are lost if the OpenCode server restarts; messages already sent are not stored or retried after a restart.
 - **Plain text messages.** Messages use Slack `mrkdwn` text plus optional `username`, `icon_emoji` and `channel` payload fields; there are no Block Kit blocks or attachments.
-- **One plugin instance sees one event stream.** The OpenCode server decides which events are delivered to the plugin location.
+- **One message per event for this project.** OpenCode delivers every session event to every loaded plugin instance; only the canonical checkout instance subscribes, and it ignores sessions from other projects. Worktree sessions of the same project notify once.
 
 ## Delivery and retry behaviour
 

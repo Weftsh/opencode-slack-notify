@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { Plugin } from "@opencode/plugin";
 import { normalizeConfig, type Config } from "./config.ts";
 import { createLogger } from "./log.ts";
@@ -12,10 +13,31 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function real(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * OpenCode runs a plugin instance per location, including worktrees. Every instance receives the
+ * same server-wide event stream, so only the canonical checkout subscribes; otherwise one
+ * session would produce one Slack message per worktree plus the checkout.
+ */
+export function isCanonicalLocation(ctx: {
+  location: { directory: string; project: { canonical: string } };
+}): boolean {
+  return real(ctx.location.directory) === real(ctx.location.project.canonical);
+}
+
 export default Plugin.define({
   id: "opencode-slack-notify",
 
   async setup(ctx) {
+    if (!isCanonicalLocation(ctx)) return;
+
     let config: Config;
     try {
       config = normalizeConfig(ctx.options);
@@ -44,6 +66,7 @@ export default Plugin.define({
       getSession: (sessionID) => ctx.session.get({ sessionID }),
       send: (payload) => sender.send(payload),
       log,
+      projectID: ctx.location.project.id,
     });
 
     const controller = new AbortController();

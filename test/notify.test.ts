@@ -339,3 +339,56 @@ describe("createNotifier", () => {
     expect(calls).toEqual(["ses_specific"]);
   });
 });
+
+describe("createNotifier project scoping", () => {
+  test("with a projectID, only sessions of that project notify", async () => {
+    const config = normalizeConfig({});
+    const payloads: SlackPayload[] = [];
+    const sessions = new Map<string, SessionLike>([
+      ["ses_mine", ghSession({ id: "ses_mine", projectID: "proj_1" })],
+      ["ses_other", ghSession({ id: "ses_other", projectID: "proj_2" })],
+      ["ses_unknown", ghSession({ id: "ses_unknown" })],
+    ]);
+    const { lines, log } = captureLog();
+    const notifier = createNotifier({
+      config,
+      projectID: "proj_1",
+      log,
+      getSession: async (id) => sessions.get(id),
+      send: (payload) => {
+        payloads.push(payload);
+      },
+    });
+
+    await notifier(event("session.execution.succeeded", { sessionID: "ses_mine" }));
+    await notifier(event("session.execution.succeeded", { sessionID: "ses_other" }));
+    await notifier(event("session.execution.succeeded", { sessionID: "ses_unknown" }));
+    await notifier(event("session.execution.succeeded", { sessionID: "ses_missing" }));
+
+    expect(payloads).toHaveLength(1);
+    expect(payloads[0]!.text).toContain("Session: ses_mine");
+    expect(
+      lines.filter((entry) => entry.level === "debug" && entry.message.includes("skipping")).length,
+    ).toBe(3);
+  });
+
+  test("with a projectID, an unreadable session is skipped even when no source filter is set", async () => {
+    const config = normalizeConfig({});
+    const payloads: SlackPayload[] = [];
+    const { lines, log } = captureLog();
+    const notifier = createNotifier({
+      config,
+      projectID: "proj_1",
+      log,
+      getSession: async () => {
+        throw new Error("session gone");
+      },
+      send: (payload) => {
+        payloads.push(payload);
+      },
+    });
+    await notifier(event("session.execution.failed", { sessionID: "ses_gone", error: { type: "X", message: "y" } }));
+    expect(payloads).toEqual([]);
+    expect(lines.some((entry) => entry.message.includes("session could not be read"))).toBe(true);
+  });
+});

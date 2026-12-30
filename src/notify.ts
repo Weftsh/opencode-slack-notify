@@ -24,6 +24,11 @@ export interface NotifierDeps {
   getSession: GetSession;
   send: (payload: SlackPayload) => Promise<void> | void;
   log?: Log;
+  /**
+   * When set, only sessions belonging to this project notify. Every plugin instance on an
+   * OpenCode server receives every session event, so the canonical instance filters by project.
+   */
+  projectID?: string;
 }
 
 function errorMessage(error: unknown): string {
@@ -82,6 +87,19 @@ export function createNotifier(deps: NotifierDeps): (event: NotifyEvent) => Prom
       } catch (error) {
         log("debug", `could not read session ${sessionID} for ${type}: ${errorMessage(error)}`);
         session = undefined;
+      }
+
+      if (deps.projectID !== undefined) {
+        // The event stream is server-wide; filter to this project so other projects' sessions
+        // never notify and a single canonical instance handles worktree sessions too.
+        if (!session) {
+          log("debug", `skipping ${type} for session ${sessionID}: session could not be read`);
+          return;
+        }
+        if (session.projectID !== deps.projectID) {
+          log("debug", `skipping ${type} for session ${sessionID}: belongs to another project`);
+          return;
+        }
       }
 
       if (config.sources !== undefined) {

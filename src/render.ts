@@ -9,6 +9,7 @@ export interface SlackPayload {
 
 export interface SessionLike {
   id?: string;
+  projectID?: string;
   title?: string;
   agent?: string;
   metadata?: Record<string, unknown>;
