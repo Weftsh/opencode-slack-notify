@@ -44,6 +44,7 @@ export default Plugin.define({
       getSession: (sessionID) => ctx.session.get({ sessionID }),
       send: (payload) => sender.send(payload),
       log,
+      projectID: ctx.location.project.id,
     });
 
     const controller = new AbortController();

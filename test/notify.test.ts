@@ -1,18 +1,26 @@
-import { describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 import { SUPPORTED_EVENTS, normalizeConfig } from "../src/config.ts";
 import type { Log, LogLevel } from "../src/log.ts";
 import {
+  MAX_SEEN_EVENTS,
+  SEEN_EVENTS,
   createNotifier,
   extractError,
   shouldNotify,
   type GetSession,
   type NotifyEvent,
 } from "../src/notify.ts";
+
+beforeEach(() => {
+  const seen = (globalThis as Record<symbol, unknown>)[SEEN_EVENTS];
+  if (seen instanceof Set) seen.clear();
+});
 import type { SessionLike, SlackPayload } from "../src/render.ts";
 
 function ghSession(overrides: Partial<SessionLike> = {}): SessionLike {
   return {
     id: "ses_gh",
+    projectID: "proj_1",
     agent: "builder",
     title: "[gh issue #12] builder: Some title",
     metadata: {
@@ -82,6 +90,7 @@ describe("createNotifier", () => {
     const payloads: SlackPayload[] = [];
     const calls: string[] = [];
     const notifier = createNotifier({
+      projectID: "proj_1",
       config,
       getSession: async (id) => {
         calls.push(id);
@@ -136,6 +145,7 @@ describe("createNotifier", () => {
     const calls: string[] = [];
     const { lines, log } = captureLog();
     const notifier = createNotifier({
+      projectID: "proj_1",
       config,
       log,
       getSession: async (id) => {
@@ -174,6 +184,7 @@ describe("createNotifier", () => {
       ["weird", ghSession({ metadata: { source: 7 } })],
     ]);
     const notifier = createNotifier({
+      projectID: "proj_1",
       config,
       log,
       getSession: async (id) => sessions.get(id),
@@ -199,6 +210,7 @@ describe("createNotifier", () => {
     const payloads: SlackPayload[] = [];
     const { lines, log } = captureLog();
     const notifier = createNotifier({
+      projectID: "proj_1",
       config,
       log,
       getSession: async () => {
@@ -215,11 +227,12 @@ describe("createNotifier", () => {
     expect(lines.some((entry) => entry.level === "debug" && entry.message.includes("skipping"))).toBe(true);
   });
 
-  test("without sources, a missing or unreadable session still sends a fallback using type and session id", async () => {
+  test("without sources, an unreadable or missing session is skipped", async () => {
     const config = normalizeConfig({});
     const payloads: SlackPayload[] = [];
     const { lines, log } = captureLog();
     const notifier = createNotifier({
+      projectID: "proj_1",
       config,
       log,
       getSession: async (id) => {
@@ -235,19 +248,15 @@ describe("createNotifier", () => {
     await notifier(event("session.execution.failed", { sessionID: "missing", error: { type: "ProviderError", message: "exploded" } }));
     await notifier(event("session.execution.interrupted", { sessionID: "throws" }));
 
-    expect(payloads.map((payload) => payload.text)).toEqual([
-      ":white_check_mark: session.execution.succeeded\nSession: throws",
-      ":x: session.execution.failed\nError: ProviderError: exploded\nSession: missing",
-      ":warning: session.execution.interrupted\nSession: throws",
-    ]);
-    expect(lines.filter((entry) => entry.message.includes("fallback"))).toHaveLength(3);
-    expect(lines.every((entry) => entry.level === "debug")).toBe(true);
+    expect(payloads).toEqual([]);
+    expect(lines.filter((entry) => entry.level === "debug" && entry.message.includes("session could not be read")).length).toBeGreaterThan(0);
   });
 
   test("with an empty sources array, no session notifications are sent", async () => {
     const config = normalizeConfig({ sources: [] });
     const payloads: SlackPayload[] = [];
     const notifier = createNotifier({
+      projectID: "proj_1",
       config,
       getSession: async () => ghSession(),
       send: (payload) => {
@@ -262,6 +271,7 @@ describe("createNotifier", () => {
     const config = normalizeConfig({});
     const payloads: SlackPayload[] = [];
     const notifier = createNotifier({
+      projectID: "proj_1",
       config,
       getSession: async () => ghSession(),
       send: (payload) => {
@@ -288,6 +298,7 @@ describe("createNotifier", () => {
     const config = normalizeConfig({});
     const payloads: SlackPayload[] = [];
     const notifier = createNotifier({
+      projectID: "proj_1",
       config,
       getSession: async () => ghSession(),
       send: (payload) => {
@@ -302,6 +313,7 @@ describe("createNotifier", () => {
     const config = normalizeConfig({});
     const payloads: SlackPayload[] = [];
     const notifier = createNotifier({
+      projectID: "proj_1",
       config,
       getSession: async () => ghSession(),
       send: (payload) => {
@@ -316,6 +328,7 @@ describe("createNotifier", () => {
     const config = normalizeConfig({});
     const { lines, log } = captureLog();
     const notifier = createNotifier({
+      projectID: "proj_1",
       config,
       log,
       getSession: async () => ghSession(),
@@ -334,8 +347,190 @@ describe("createNotifier", () => {
       calls.push(id);
       return ghSession({ id });
     };
-    const notifier = createNotifier({ config, getSession, send: () => {} });
+    const notifier = createNotifier({ projectID: "proj_1", config, getSession, send: () => {} });
     await notifier(event("session.execution.succeeded", { sessionID: "ses_specific" }));
     expect(calls).toEqual(["ses_specific"]);
+  });
+});
+
+describe("createNotifier project scoping", () => {
+  test("with a projectID, only sessions of that project notify", async () => {
+    const config = normalizeConfig({});
+    const payloads: SlackPayload[] = [];
+    const sessions = new Map<string, SessionLike>([
+      ["ses_mine", ghSession({ id: "ses_mine", projectID: "proj_1" })],
+      ["ses_other", ghSession({ id: "ses_other", projectID: "proj_2" })],
+      ["ses_unknown", ghSession({ id: "ses_unknown", projectID: undefined })],
+    ]);
+    const { lines, log } = captureLog();
+    const notifier = createNotifier({
+      projectID: "proj_1",
+      config,
+      log,
+      getSession: async (id) => sessions.get(id),
+      send: (payload) => {
+        payloads.push(payload);
+      },
+    });
+
+    await notifier(event("session.execution.succeeded", { sessionID: "ses_mine" }));
+    await notifier(event("session.execution.succeeded", { sessionID: "ses_other" }));
+    await notifier(event("session.execution.succeeded", { sessionID: "ses_unknown" }));
+    await notifier(event("session.execution.succeeded", { sessionID: "ses_missing" }));
+
+    expect(payloads).toHaveLength(1);
+    expect(payloads[0]!.text).toContain("Session: ses_mine");
+    expect(
+      lines.filter((entry) => entry.level === "debug" && entry.message.includes("skipping")).length,
+    ).toBe(3);
+  });
+
+  test("with a projectID, an unreadable session is skipped even when no source filter is set", async () => {
+    const config = normalizeConfig({});
+    const payloads: SlackPayload[] = [];
+    const { lines, log } = captureLog();
+    const notifier = createNotifier({
+      projectID: "proj_1",
+      config,
+      log,
+      getSession: async () => {
+        throw new Error("session gone");
+      },
+      send: (payload) => {
+        payloads.push(payload);
+      },
+    });
+    await notifier(event("session.execution.failed", { sessionID: "ses_gone", error: { type: "X", message: "y" } }));
+    expect(payloads).toEqual([]);
+    expect(lines.some((entry) => entry.message.includes("session could not be read"))).toBe(true);
+  });
+});
+
+describe("createNotifier event-id de-duplication", () => {
+  const succeeded = (id: string | undefined, sessionID = "ses_gh"): NotifyEvent => ({
+    ...(id === undefined ? {} : { id }),
+    type: "session.execution.succeeded",
+    data: { sessionID },
+  });
+
+  test("sends once for an event id across notifiers and skips repeats", async () => {
+    const config = normalizeConfig({});
+    const payloads: SlackPayload[] = [];
+    const make = () =>
+      createNotifier({
+        projectID: "proj_1",
+        config,
+        getSession: async () => ghSession(),
+        send: (payload) => {
+          payloads.push(payload);
+        },
+      });
+    const first = make();
+    const second = make();
+
+    await first(succeeded("evt_same_1"));
+    await second(succeeded("evt_same_1"));
+    await first(succeeded("evt_same_1"));
+    expect(payloads).toHaveLength(1);
+    expect(payloads[0]!.text).toContain("Session: ses_gh");
+
+    await second(succeeded("evt_other_2"));
+    expect(payloads).toHaveLength(2);
+  });
+
+  test("does not claim an event id before the project and source filters", async () => {
+    const config = normalizeConfig({});
+    const payloads: SlackPayload[] = [];
+    const wrongProject = createNotifier({
+      projectID: "proj_1",
+      config,
+      getSession: async () => ghSession({ projectID: "proj_2" }),
+      send: (payload) => {
+        payloads.push(payload);
+      },
+    });
+    const rightProject = createNotifier({
+      projectID: "proj_2",
+      config,
+      getSession: async () => ghSession({ projectID: "proj_2" }),
+      send: (payload) => {
+        payloads.push(payload);
+      },
+    });
+    await wrongProject(succeeded("evt_filtered_1"));
+    await rightProject(succeeded("evt_filtered_1"));
+    expect(payloads).toHaveLength(1);
+
+    const sourceConfig = normalizeConfig({ sources: ["opencode-github-triggers"] });
+    const wrongSource = createNotifier({
+      projectID: "proj_1",
+      config: sourceConfig,
+      getSession: async () => ghSession({ metadata: { source: "other" } }),
+      send: (payload) => {
+        payloads.push(payload);
+      },
+    });
+    const rightSource = createNotifier({
+      projectID: "proj_1",
+      config: sourceConfig,
+      getSession: async () => ghSession(),
+      send: (payload) => {
+        payloads.push(payload);
+      },
+    });
+    await wrongSource(succeeded("evt_filtered_2"));
+    await rightSource(succeeded("evt_filtered_2"));
+    expect(payloads).toHaveLength(2);
+  });
+
+  test("does not de-duplicate events without an id, and separates claims by webhookEnv", async () => {
+    const payloads: SlackPayload[] = [];
+    const noId = createNotifier({
+      projectID: "proj_1",
+      config: normalizeConfig({}),
+      getSession: async () => ghSession(),
+      send: (payload) => {
+        payloads.push(payload);
+      },
+    });
+    await noId(succeeded(undefined));
+    await noId(succeeded(undefined));
+    expect(payloads).toHaveLength(2);
+
+    const envA = createNotifier({
+      projectID: "proj_1",
+      config: normalizeConfig({ webhookEnv: "SLACK_A" }),
+      getSession: async () => ghSession(),
+      send: (payload) => {
+        payloads.push(payload);
+      },
+    });
+    const envB = createNotifier({
+      projectID: "proj_1",
+      config: normalizeConfig({ webhookEnv: "SLACK_B" }),
+      getSession: async () => ghSession(),
+      send: (payload) => {
+        payloads.push(payload);
+      },
+    });
+    await envA(succeeded("evt_env_shared"));
+    await envB(succeeded("evt_env_shared"));
+    expect(payloads).toHaveLength(4);
+  });
+
+  test("keeps the process-wide claim set bounded", async () => {
+    const notifier = createNotifier({
+      projectID: "proj_1",
+      config: normalizeConfig({}),
+      getSession: async () => ghSession(),
+      send: () => {},
+    });
+    for (let i = 0; i < MAX_SEEN_EVENTS + 5; i++) {
+      await notifier(succeeded(`evt_cap_${i}`));
+    }
+    const seen = (globalThis as Record<symbol, unknown>)[SEEN_EVENTS] as Set<string>;
+    expect(seen.size).toBe(MAX_SEEN_EVENTS);
+    expect(seen.has(`SLACK_WEBHOOK_URL:evt_cap_0`)).toBe(false);
+    expect(seen.has(`SLACK_WEBHOOK_URL:evt_cap_${MAX_SEEN_EVENTS + 4}`)).toBe(true);
   });
 });

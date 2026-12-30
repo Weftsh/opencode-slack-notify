@@ -9,6 +9,7 @@ export interface SlackPayload {
 
 export interface SessionLike {
   id?: string;
+  projectID?: string;
   title?: string;
   agent?: string;
   metadata?: Record<string, unknown>;
@@ -22,7 +23,7 @@ export interface RenderError {
 export interface RenderInput {
   type: NotifyEventType;
   sessionID: string;
-  session?: SessionLike;
+  session: SessionLike;
   error?: RenderError;
 }
 
@@ -134,15 +135,6 @@ export function renderMessage(input: RenderInput): string {
   const { type, sessionID, session, error } = input;
   const { emoji, verb } = STATUS[type];
   const sessionLine = `Session: ${escapeSlackText(sessionID)}`;
-
-  // With no readable session, keep the fallback to the event type and session id (plus the
-  // error for failed executions) rather than inventing a title or agent.
-  if (!session) {
-    const lines = [`${emoji} ${type}`];
-    if (type === "session.execution.failed") lines.push(renderErrorLine(error));
-    lines.push(sessionLine);
-    return lines.join("\n");
-  }
 
   const metadata = metadataOf(session);
   const parsed = parseTitle(session);

@@ -216,21 +216,6 @@ describe("renderMessage", () => {
     expect(message).toContain("\nError: unknown: unknown error\n");
   });
 
-  test("renders a fallback with just the event type, error and session id when the session is unavailable", () => {
-    expect(
-      renderMessage({ type: "session.execution.succeeded", sessionID: "ses_missing" }),
-    ).toBe(":white_check_mark: session.execution.succeeded\nSession: ses_missing");
-
-    expect(
-      renderMessage({
-        type: "session.execution.failed",
-        sessionID: "ses_missing",
-        error: { type: "ProviderError", message: "exploded" },
-      }),
-    ).toBe(
-      ":x: session.execution.failed\nError: ProviderError: exploded\nSession: ses_missing",
-    );
-  });
 
   test("falls back when metadata is incomplete or unsafe instead of creating a link", () => {
     const baseSession = {

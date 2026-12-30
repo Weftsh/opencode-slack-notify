@@ -1,7 +1,16 @@
-import { describe, expect, test, spyOn } from "bun:test";
+import { beforeEach, describe, expect, test, spyOn } from "bun:test";
 import plugin from "../src/index.ts";
+import { SEEN_EVENTS } from "../src/notify.ts";
+import { SENDER_STATES } from "../src/sender.ts";
 
 const ENV = "SLACK_NOTIFY_TEST_WEBHOOK_ENV";
+
+beforeEach(() => {
+  const seen = (globalThis as Record<symbol, unknown>)[SEEN_EVENTS];
+  if (seen instanceof Set) seen.clear();
+  const states = (globalThis as Record<symbol, unknown>)[SENDER_STATES];
+  if (states instanceof Map) states.clear();
+});
 
 function captureConsole(method: "log" | "error", onLine?: (line: string) => void) {
   const lines: string[] = [];
@@ -16,11 +25,27 @@ function captureConsole(method: "log" | "error", onLine?: (line: string) => void
   };
 }
 
-function fakeContext(options: Record<string, unknown>, subscribe: (options: any) => AsyncIterable<unknown>) {
+interface FakeContextOverrides {
+  directory?: string;
+  canonical?: string;
+  projectID?: string;
+  /** When null, session lookup throws (unreadable session). */
+  session?: Record<string, unknown> | null;
+}
+
+function fakeContext(
+  options: Record<string, unknown>,
+  subscribe: (options: any) => AsyncIterable<unknown>,
+  overrides: FakeContextOverrides = {},
+) {
+  const directory = overrides.directory ?? "/tmp/slack-notify-test/repo";
+  const canonical = overrides.canonical ?? "/tmp/slack-notify-test/repo";
+  const projectID = overrides.projectID ?? "proj_test";
   const subscribeCalls: any[] = [];
   const sessionCalls: string[] = [];
   const ctx = {
     options,
+    location: { directory, project: { id: projectID, canonical } },
     event: {
       subscribe: (subscribeOptions: any) => {
         subscribeCalls.push(subscribeOptions);
@@ -30,8 +55,10 @@ function fakeContext(options: Record<string, unknown>, subscribe: (options: any)
     session: {
       get: async ({ sessionID }: { sessionID: string }) => {
         sessionCalls.push(sessionID);
+        if (overrides.session === null) throw new Error("SessionNotFoundError: not found");
         return {
           id: sessionID,
+          projectID,
           agent: "builder",
           title: "[gh issue #12] builder: Some title",
           metadata: {
@@ -42,6 +69,7 @@ function fakeContext(options: Record<string, unknown>, subscribe: (options: any)
             number: 12,
             sha: "",
           },
+          ...overrides.session,
         };
       },
     },
@@ -302,6 +330,167 @@ describe("opencode-slack-notify plugin", () => {
       errorConsole.restore();
       if (previousEnv === undefined) delete process.env[ENV];
       else process.env[ENV] = previousEnv;
+    }
+  });
+});
+
+describe("instance scoping and event de-duplication", () => {
+  test("a non-canonical instance (worktree or subdirectory) still subscribes and notifies", async () => {
+    const previous = process.env[ENV];
+    process.env[ENV] = "https://hooks.slack.example/services/T000/B000/SECRET";
+    const originalFetch = globalThis.fetch;
+    const fetchCalls: Array<{ url: string; init: RequestInit }> = [];
+    let fetchCalled!: () => void;
+    const didFetch = new Promise<void>((resolve) => {
+      fetchCalled = resolve;
+    });
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      fetchCalls.push({ url: String(input), init: init ?? {} });
+      fetchCalled();
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
+    const errorConsole = captureConsole("error");
+    let cleanup: (() => void) | undefined;
+    try {
+      const { ctx, subscribeCalls, sessionCalls } = fakeContext(
+        { webhookEnv: ENV },
+        () =>
+          (async function* () {
+            yield {
+              id: "evt_noncanonical_1",
+              type: "session.execution.succeeded",
+              data: { sessionID: "ses_wt" },
+            };
+          })(),
+        {
+          directory: "/tmp/slack-notify-test/worktree/task-1",
+          canonical: "/tmp/slack-notify-test/repo",
+        },
+      );
+      const result = await plugin.setup(ctx as never);
+      expect(result).toBeTypeOf("function");
+      cleanup = result as () => void;
+      await didFetch;
+      expect(subscribeCalls).toHaveLength(1);
+      expect(sessionCalls).toEqual(["ses_wt"]);
+      expect(fetchCalls).toHaveLength(1);
+      const payload = JSON.parse(String(fetchCalls[0]!.init.body));
+      expect(payload.text).toContain("Session: ses_wt");
+      expect(errorConsole.lines).toEqual([]);
+    } finally {
+      cleanup?.();
+      globalThis.fetch = originalFetch;
+      errorConsole.restore();
+      if (previous === undefined) delete process.env[ENV];
+      else process.env[ENV] = previous;
+    }
+  });
+
+  test("two instances receiving the same event send one message", async () => {
+    const previous = process.env[ENV];
+    process.env[ENV] = "https://hooks.slack.example/services/T000/B000/SECRET";
+    const originalFetch = globalThis.fetch;
+    const fetchCalls: Array<{ url: string; init: RequestInit }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      fetchCalls.push({ url: String(input), init: init ?? {} });
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
+    const errorConsole = captureConsole("error");
+    const cleanups: Array<() => void> = [];
+    try {
+      const sharedEvent = {
+        id: "evt_two_instances_1",
+        type: "session.execution.succeeded",
+        data: { sessionID: "ses_shared" },
+      };
+      const stream = () =>
+        (async function* () {
+          yield sharedEvent;
+        })();
+      const canonical = fakeContext({ webhookEnv: ENV }, stream, {
+        directory: "/tmp/slack-notify-test/repo",
+        canonical: "/tmp/slack-notify-test/repo",
+      });
+      const worktree = fakeContext({ webhookEnv: ENV }, stream, {
+        directory: "/tmp/slack-notify-test/worktree/task-1",
+        canonical: "/tmp/slack-notify-test/repo",
+      });
+
+      const cleanupA = (await plugin.setup(canonical.ctx as never)) as () => void;
+      cleanups.push(cleanupA);
+      const cleanupB = (await plugin.setup(worktree.ctx as never)) as () => void;
+      cleanups.push(cleanupB);
+
+      const deadline = Date.now() + 2000;
+      while (
+        (canonical.sessionCalls.length === 0 || worktree.sessionCalls.length === 0) &&
+        Date.now() < deadline
+      ) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      for (let i = 0; i < 10; i++) await new Promise((resolve) => setImmediate(resolve));
+
+      expect(canonical.sessionCalls).toEqual(["ses_shared"]);
+      expect(worktree.sessionCalls).toEqual(["ses_shared"]);
+      expect(fetchCalls).toHaveLength(1);
+      const payload = JSON.parse(String(fetchCalls[0]!.init.body));
+      expect(payload.text).toContain("Session: ses_shared");
+      expect(errorConsole.lines).toEqual([]);
+    } finally {
+      for (const cleanup of cleanups) cleanup();
+      globalThis.fetch = originalFetch;
+      errorConsole.restore();
+      if (previous === undefined) delete process.env[ENV];
+      else process.env[ENV] = previous;
+    }
+  });
+
+  test("sessions from another project and unreadable sessions do not notify", async () => {
+    const previous = process.env[ENV];
+    const previousDebug = process.env.SLACK_NOTIFY_DEBUG;
+    process.env[ENV] = "https://hooks.slack.example/services/T000/B000/SECRET";
+    process.env.SLACK_NOTIFY_DEBUG = "1";
+    const originalFetch = globalThis.fetch;
+    const fetchCalls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      fetchCalls.push(String(input));
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
+    const logConsole = captureConsole("log");
+    const errorConsole = captureConsole("error");
+    try {
+      for (const session of [{ projectID: "proj_other" }, null]) {
+        let streamDone!: () => void;
+        const done = new Promise<void>((resolve) => {
+          streamDone = resolve;
+        });
+        const { ctx, sessionCalls } = fakeContext(
+          { webhookEnv: ENV },
+          () =>
+            (async function* () {
+              yield { type: "session.execution.succeeded", data: { sessionID: "ses_probe" } };
+              await Promise.resolve();
+              streamDone();
+            })(),
+          { session },
+        );
+        const cleanup = await plugin.setup(ctx as never);
+        await done;
+        expect(sessionCalls).toEqual(["ses_probe"]);
+        await (cleanup as () => void)();
+      }
+      expect(fetchCalls).toEqual([]);
+      expect(logConsole.lines.join("\n")).toContain("belongs to another project");
+      expect(logConsole.lines.join("\n")).toContain("session could not be read");
+      expect(errorConsole.lines).toEqual([]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      logConsole.restore();
+      errorConsole.restore();
+      if (previous === undefined) delete process.env[ENV];
+      else process.env[ENV] = previous;
+      if (previousDebug === undefined) delete process.env.SLACK_NOTIFY_DEBUG;
+      else process.env.SLACK_NOTIFY_DEBUG = previousDebug;
     }
   });
 });
